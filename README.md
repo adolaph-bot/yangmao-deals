@@ -35,7 +35,9 @@ feeding a dashboard plus a high-value alert pipeline (score >= 70).
 git clone https://github.com/adolaph-bot/yangmao-deals.git
 cd yangmao-deals
 python3 yangmao_backend.py
-# GET http://127.0.0.1:18790/api/deals
+# Website:  http://127.0.0.1:18790/          (searchable deal feed)
+# JSON API: http://127.0.0.1:18790/api/deals
+# Health:   http://127.0.0.1:18790/health
 ```
 
 Configuration via environment variables (see `.env.example`):
@@ -45,6 +47,9 @@ Configuration via environment variables (see `.env.example`):
 | `YANGMAO_PORT` | `18790` | HTTP listen port |
 | `YANGMAO_DATA` | `./data.json` | State snapshot path |
 | `YANGMAO_REFRESH` | `600` | Refresh interval, seconds |
+| `YANGMAO_LLM_API_KEY` | _(unset)_ | Optional: enables model analysis |
+| `YANGMAO_LLM_BASE_URL` | `https://api.openai.com/v1` | Any OpenAI-compatible endpoint |
+| `YANGMAO_LLM_MODEL` | _(unset)_ | Model name for analysis |
 
 ## API
 
@@ -62,11 +67,31 @@ Configuration via environment variables (see `.env.example`):
 }
 ```
 
-## Screenshot
+## Website
 
-> Dashboard screenshot placeholder — the companion dashboard ("羊毛空间")
-> renders this API as a ranked, source-filterable feed with value grades and
-> publish-time labels. Screenshots will be added under `docs/`.
+`/` serves a dependency-free feed page: ranked cards with score, grade,
+source and publish time, plus title/source search. It renders `/api/deals`
+with `textContent` only, so scraped titles cannot inject markup.
+
+## Model analysis (optional)
+
+With `YANGMAO_LLM_API_KEY` and `YANGMAO_LLM_MODEL` set (any OpenAI-compatible
+endpoint, e.g. a local gateway), `POST /api/analyze` with
+`{"title": "...", "url": "..."}` asks the model whether the deal is official
+credit or virtual relay credit, what the eligibility gates are (region /
+card / student / new user), and whether it is worth claiming. Without a key
+it answers `503` — it never fabricates an analysis, and the aggregator itself
+spends nothing.
+
+Relay / 公益站 virtual credits are capped at score 20 in `score()`: a large
+nominal balance there is not spendable official credit and must never enter
+the high-value alert band.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 ## How scoring works
 
@@ -79,6 +104,7 @@ See `score()` in `yangmao_backend.py`: +10 per value keyword, +dollar amount
 - More sources (Telegram channels, additional RSS)
 - Eligibility extraction (region / card / student / expiry) per item
 - Webhook alerts for score >= 70 items
+- Per-item model analysis cached alongside the feed
 
 ## License
 

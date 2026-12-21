@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Yangmao Deals backend: multi-source freebie/deal aggregation with value scoring."""
 import json, os, re, time, threading, subprocess, html
+import urllib.request, urllib.error
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BLOCK = ["游戏","免费领取","epic","steam","抽奖","生成视频","视频额度","小模型","试用装","优惠券5元"]
-BOOST = ["免费","额度","API","Claude","GPT","Gemini","VPS","服务器","会员","订阅","白嫖","公益站","签到","美元","$"]
+BOOST = ["免费","额度","API","Claude","GPT","Gemini","VPS","服务器","会员","订阅","白嫖","签到","美元","$"]
+# Virtual credits from relay / "公益站" sites look large on paper but are not
+# spendable official credit, so they must never reach the high-value band.
+VIRTUAL_CREDIT = ["公益站", "中转站", "API中转"]
 DATA = Path(os.environ.get("YANGMAO_DATA", "./data.json"))
 PORT = int(os.environ.get("YANGMAO_PORT", "18790"))
 REFRESH_SECONDS = int(os.environ.get("YANGMAO_REFRESH", "600"))
+# Optional model analysis (any OpenAI-compatible chat-completions endpoint).
+# Unset by default: the aggregator itself needs no key and spends nothing.
+LLM_API_KEY = os.environ.get("YANGMAO_LLM_API_KEY", "")
+LLM_BASE_URL = os.environ.get("YANGMAO_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+LLM_MODEL = os.environ.get("YANGMAO_LLM_MODEL", "")
 state = {"updated": 0, "items": [], "sources": {}}
 
 def score(title):
@@ -18,6 +27,8 @@ def score(title):
     s = sum(10 for b in BOOST if b.lower() in t)
     m = re.search(r"\$(\d+)", title)
     if m: s += min(int(m.group(1)), 100)
+    if any(v in title for v in VIRTUAL_CREDIT):
+        s = min(s, 20)
     return s
 
 def mk(title, url, source, published, sc=None):
@@ -187,39 +198,177 @@ FETCHERS = [
     ("云服务免费层", lambda: fetch_github_atom("ripienaar/free-for-dev", "云服务免费层")),
 ]
 
+
+def dedup_items(items, cap=80):
+    """Highest score wins per canonical URL; result sorted by score."""
+    seen, out = set(), []
+    for it in sorted(items, key=lambda x: -x["score"]):
+        if it["url"] in seen:
+            continue
+        seen.add(it["url"])
+        out.append(it)
+    return out[:cap]
+
+def load_state():
+    """Serve the last persisted snapshot immediately on restart instead of
+    an empty feed while the first refresh is still running."""
+    try:
+        saved = json.loads(DATA.read_text())
+        if isinstance(saved.get("items"), list):
+            state.update(updated=saved.get("updated", 0),
+                         items=saved["items"],
+                         sources=saved.get("sources", {}))
+    except Exception:
+        pass
+    return state
+
+def refresh_once():
+    items, sources = [], {}
+    for name, fn in FETCHERS:
+        try:
+            got = fn()
+            sources[name] = len(got)
+            items += got
+        except Exception as e:
+            sources[name] = f"err: {e}"[:120]
+            print(name, "err", e, flush=True)
+    dedup = dedup_items(items)
+    state.update(updated=int(time.time()), items=dedup, sources=sources)
+    DATA.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DATA.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False))
+    tmp.replace(DATA)
+    print("refreshed", len(dedup), sources, flush=True)
+    return state
+
 def refresh():
     while True:
-        items, sources = [], {}
-        for name, fn in FETCHERS:
-            try:
-                got = fn()
-                sources[name] = len(got)
-                items += got
-            except Exception as e:
-                sources[name] = f"err: {e}"[:120]
-                print(name, "err", e, flush=True)
-        seen, dedup = set(), []
-        for it in sorted(items, key=lambda x: -x["score"]):
-            if it["url"] in seen: continue
-            seen.add(it["url"]); dedup.append(it)
-        state.update(updated=int(time.time()), items=dedup[:80], sources=sources)
-        DATA.parent.mkdir(parents=True, exist_ok=True)
-        tmp = DATA.with_suffix(".tmp"); tmp.write_text(json.dumps(state, ensure_ascii=False)); tmp.replace(DATA)
-        print("refreshed", len(dedup), sources, flush=True)
+        refresh_once()
         time.sleep(REFRESH_SECONDS)
 
+def analyze_with_model(title, url=""):
+    """Ask an OpenAI-compatible model whether a deal is actually usable.
+
+    Returns the model's text. Raises RuntimeError when no model is
+    configured, so callers can answer 503 instead of faking an analysis.
+    The key only ever comes from the environment, never from code or git.
+    """
+    if not (LLM_API_KEY and LLM_MODEL):
+        raise RuntimeError("model analysis not configured "
+                           "(set YANGMAO_LLM_API_KEY and YANGMAO_LLM_MODEL)")
+    prompt = (
+        "判断这条免费额度/优惠信息是否真正可用，只依据标题和链接，不要编造。"
+        "依次回答：1) 是官方额度还是中转站虚额度；2) 领取门槛（地区/绑卡/"
+        "学生/新用户/邀请码）；3) 值不值得领，一句话结论。\n"
+        f"标题：{title}\n链接：{url}")
+    body = json.dumps({
+        "model": LLM_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+    }).encode()
+    req = urllib.request.Request(
+        LLM_BASE_URL + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {LLM_API_KEY}"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read())
+    return data["choices"][0]["message"]["content"].strip()
+
+INDEX_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>羊毛空间 · Yangmao Deals</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#faf7f2;color:#222}
+header{padding:20px;max-width:880px;margin:auto}
+h1{margin:0 0 4px;font-size:26px} .sub{color:#777;font-size:14px}
+input{width:100%;box-sizing:border-box;padding:10px 12px;margin:14px 0;
+border:1px solid #ddd;border-radius:10px;font-size:15px}
+main{max-width:880px;margin:auto;padding:0 20px 32px}
+.card{background:#fff;border:1px solid #eee;border-radius:12px;
+padding:12px 14px;margin:10px 0}
+.card a{color:#b33;text-decoration:none;font-weight:600}
+.meta{color:#888;font-size:13px;margin-top:4px}
+.score{float:right;font-weight:700;color:#c60}
+</style></head><body>
+<header><h1>🦙 羊毛空间</h1>
+<div class="sub" id="sub">加载中…</div>
+<input id="q" placeholder="搜索标题 / 来源（例如 VPS、额度、Claude）">
+</header><main id="list"></main>
+<script>
+let items=[];
+function render(){
+  const q=document.getElementById('q').value.trim().toLowerCase();
+  const list=document.getElementById('list'); list.textContent='';
+  for(const it of items){
+    if(q && !(it.title+' '+it.source).toLowerCase().includes(q)) continue;
+    const card=document.createElement('div'); card.className='card';
+    const sc=document.createElement('span'); sc.className='score';
+    sc.textContent=it.score+' · '+it.grade; card.appendChild(sc);
+    const a=document.createElement('a'); a.href=it.url; a.target='_blank';
+    a.rel='noopener'; a.textContent=it.title; card.appendChild(a);
+    const meta=document.createElement('div'); meta.className='meta';
+    meta.textContent=it.source+(it.published?' · '+it.published:' · 时间未知');
+    card.appendChild(meta); list.appendChild(card);
+  }
+  if(!list.children.length) list.textContent='没有符合的条目。';
+}
+fetch('/api/deals').then(r=>r.json()).then(d=>{
+  items=d.items||[];
+  document.getElementById('sub').textContent=
+    items.length+' 条 · 更新于 '+new Date(d.updated*1000).toLocaleString();
+  render();
+}).catch(()=>{document.getElementById('sub').textContent='数据加载失败';});
+document.getElementById('q').addEventListener('input',render);
+</script></body></html>"""
+
 class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path.split("?")[0] not in ("/api/deals", "/"):
-            self.send_response(404); self.end_headers(); return
-        body = json.dumps(state, ensure_ascii=False).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+    def _send(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers(); self.wfile.write(body)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode(),
+                   "application/json; charset=utf-8")
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/":
+            self._send(200, INDEX_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/api/deals":
+            self._json(200, state)
+        elif path == "/health":
+            self._json(200, {"ok": True, "updated": state["updated"],
+                             "items": len(state["items"]),
+                             "model_analysis": bool(LLM_API_KEY and LLM_MODEL)})
+        else:
+            self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/api/analyze":
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 8192)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            title = str(payload.get("title") or "").strip()
+            if not title:
+                self._json(400, {"error": "title required"})
+                return
+            self._json(200, {"analysis": analyze_with_model(
+                title, str(payload.get("url") or ""))})
+        except RuntimeError as e:
+            self._json(503, {"error": str(e)})
+        except Exception as e:
+            self._json(502, {"error": f"model call failed: {e}"[:200]})
+
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
+    load_state()
     threading.Thread(target=refresh, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
